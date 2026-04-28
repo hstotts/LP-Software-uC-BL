@@ -1,0 +1,8 @@
+TAGS
+.vscode
+Debug/*
+Build/*
+.DS_Store
+*.log
+*.tmp
+*.swp

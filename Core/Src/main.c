@@ -76,8 +76,13 @@ static void MX_I2C4_Init(void);
  * OTA write unless you are intentionally replacing the golden image.
  *
  * Slot 5 = Sector S4 @ 0x08010000 (64 KB, Bank 1).
- * Change this if your golden image lives in a different sector.              */
+ * Change this if the golden image lives in a different sector.              */
 #define BOOTLOADER_GOLDEN_SLOT_IDX   5u
+
+// Flash address of the golden image — must match the golden image
+// linker script FLASH ORIGIN and the slot index above.
+// Slot 5 = Sector S4 @ 0x08010000.
+#define BOOTLOADER_GOLDEN_FLASH_ADDR  0x08010000u
 
 /* Number of consecutive boot attempts the bootloader will make before
  * declaring an image unhealthy and falling back to the golden image.
@@ -160,6 +165,8 @@ static bool fall_back_to_golden(fram_meta_block_t* blk,
  * ============================================================================ */
 void JumpToApp(void)
 {
+    // TEMPORARY: force re-init of FRAM metadata. Remove after one boot.
+    //FRAMMETA_BL_InitDefaults(BOOTLOADER_GOLDEN_SLOT_IDX);
     fram_meta_block_t blk;
     uint16_t cur_addr = 0;
 
@@ -387,6 +394,13 @@ void JumpToApp(void)
     uint32_t  app_sp       = vector_table[0];   /* Initial Stack Pointer      */
     uint32_t  app_start    = vector_table[1];   /* Reset Handler address      */
 
+    // De-initialise all bootloader peripherals before jumping so the
+    // application starts with a clean peripheral state.
+    HAL_I2C_DeInit(&hi2c4);
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_8 | GPIO_PIN_9);  // I2C4 pins
+    __HAL_RCC_I2C4_FORCE_RESET();
+    HAL_Delay(10);
+    __HAL_RCC_I2C4_RELEASE_RESET();
     /* Disable all interrupts and stop the SysTick before transferring control */
     __disable_irq();
     SysTick->CTRL = 0;
@@ -423,7 +437,7 @@ int main(void)
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/
-//  MPU_Config();
+	//  MPU_Config();
 
   /* MCU Configuration--------------------------------------------------------*/
   HAL_Init();
@@ -607,8 +621,12 @@ void MPU_Config(void)
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  __disable_irq();
-  while (1) {}
+  //__disable_irq();
+  while (1) {
+      // Refresh IWDG to prevent unintended reset during debug.
+      // In production this loop should never be reached.
+      HAL_IWDG_Refresh(&hiwdg);
+  }
   /* USER CODE END Error_Handler_Debug */
 }
 

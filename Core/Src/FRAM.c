@@ -8,6 +8,20 @@
 #include "FRAM.h"
 #include <string.h>
 
+/* The "golden image" slot is the permanently installed fail-safe firmware.
+ * The bootloader falls back to this slot whenever any other image is corrupt
+ * or has exhausted its boot attempts.  It should never be the target of an
+ * OTA write unless you are intentionally replacing the golden image.
+ *
+ * Slot 5 = Sector S4 @ 0x08010000 (64 KB, Bank 1).
+ * Change this if the golden image lives in a different sector.              */
+#define BOOTLOADER_GOLDEN_SLOT_IDX   5u
+
+// Flash address of the golden image — must match the golden image
+// linker script FLASH ORIGIN and the slot index above.
+// Slot 5 = Sector S4 @ 0x08010000.
+#define BOOTLOADER_GOLDEN_FLASH_ADDR  0x08010000u
+
 /* ============================================================================
  * CRC16-CCITT
  * init=0xFFFF, poly=0x1021 (same as application and ground software)
@@ -58,12 +72,18 @@ uint32_t Calc_CRC32(const uint8_t* data, uint32_t length)
 
 HAL_StatusTypeDef writeFRAM(uint16_t addr, uint8_t* data, uint32_t size)
 {
-    return HAL_I2C_Mem_Write(&hi2c4, FRAM_I2C_ADDR, addr, 2, data, size, 50);
+    // Timeout scaled to transfer size: 2ms per byte minimum, 500ms floor.
+    // A 494-byte block write needs ~44ms at 100kHz — the old 50ms was too tight.
+    uint32_t timeout = size * 2u;
+    if (timeout < 500u) timeout = 500u;
+    return HAL_I2C_Mem_Write(&hi2c4, FRAM_I2C_ADDR, addr, 2, data, size, timeout);
 }
 
 HAL_StatusTypeDef readFRAM(uint16_t addr, uint8_t* buf, uint32_t size)
 {
-    return HAL_I2C_Mem_Read(&hi2c4, FRAM_I2C_ADDR_READ, addr, 2, buf, size, 50);
+    uint32_t timeout = size * 2u;
+    if (timeout < 500u) timeout = 500u;
+    return HAL_I2C_Mem_Read(&hi2c4, FRAM_I2C_ADDR_READ, addr, 2, buf, size, timeout);
 }
 
 /* ============================================================================
@@ -157,7 +177,7 @@ bool FRAMMETA_BL_InitDefaults(uint8_t active_idx)
     blk.version    = META_VER;
     blk.seq        = 1;
     blk.active_idx = active_idx;
-    blk.commit     = META_WIP;  /* written first; commit byte overwritten last */
+	
 
     for (uint8_t i = 0; i < NUM_SLOTS; i++) {
         uint8_t* raw = blk.rec[i];
@@ -165,23 +185,37 @@ bool FRAMMETA_BL_InitDefaults(uint8_t active_idx)
         raw[SLOT_OFF_IMAGE_INDEX]  = i + 1;
         raw[SLOT_OFF_BOOT_COUNTER] = 3;
         raw[SLOT_OFF_BOOT_FB]      = BOOT_NEW_IMAGE;
-        /* Only the active slot starts as CONFIRMED; all others are PENDING   */
         raw[SLOT_OFF_NEW_META]     = (i == (uint8_t)(active_idx - 1u))
-                                     ? META_CONFIRMED : META_PENDING;
+                                    ? META_CONFIRMED : META_PENDING;
         raw[SLOT_OFF_ERROR_CODE]   = NO_BOOT_ERROR;
+
+        // Pre-populate the golden slot's flash address so the bootloader
+        // can jump to it on first boot without needing an OTA write.
+        // All other slots get address=0 until an OTA upload fills them in.
+        if (i == (uint8_t)(BOOTLOADER_GOLDEN_SLOT_IDX - 1u)) {
+            uint32_t addr = BOOTLOADER_GOLDEN_FLASH_ADDR;
+            raw[SLOT_OFF_FLASH_ADDR + 0] = (uint8_t)( addr        & 0xFF);
+            raw[SLOT_OFF_FLASH_ADDR + 1] = (uint8_t)((addr >>  8) & 0xFF);
+            raw[SLOT_OFF_FLASH_ADDR + 2] = (uint8_t)((addr >> 16) & 0xFF);
+            raw[SLOT_OFF_FLASH_ADDR + 3] = (uint8_t)((addr >> 24) & 0xFF);
+        }
+
         SLOT_RecalcCRC(raw);
     }
 
-    blk.crc16 = block_crc(&blk);
+    // Compute CRC with META_OK so it matches the final committed state
+    blk.commit = META_OK;
+    blk.crc16  = block_crc(&blk);
 
-    /* Write the full block to slot A */
+    // Write body with META_WIP so an interrupted write is detectable on readback
+    blk.commit = META_WIP;
     if (writeFRAM(FRAM_META_BLK_A_ADDR, (uint8_t*)&blk, sizeof(blk)) != HAL_OK)
         return false;
 
-    /* Overwrite commit byte last — this is what makes the block "valid" */
+    // Write commit byte last — this is what makes the block pass valid_blk()
     uint8_t ok = META_OK;
     if (writeFRAM(FRAM_META_BLK_A_ADDR + offsetof(fram_meta_block_t, commit),
-                  &ok, 1) != HAL_OK)
+                &ok, 1) != HAL_OK)
         return false;
 
     return true;
@@ -195,16 +229,21 @@ bool FRAMMETA_BL_CommitNext(fram_meta_block_t* blk, uint16_t cur_addr)
                    ? FRAM_META_BLK_B_ADDR
                    : FRAM_META_BLK_A_ADDR;
 
-    blk->commit = META_WIP;                          /* mark as in-progress    */
-    blk->seq    = (uint16_t)(blk->seq + 1u);         /* bump generation counter */
-    blk->crc16  = block_crc(blk);                    /* recompute block CRC    */
+    blk->seq = (uint16_t)(blk->seq + 1u);   /* bump generation counter */
 
+    // Compute CRC with META_OK so it matches the final committed state
+    blk->commit = META_OK;
+    blk->crc16  = block_crc(blk);
+
+    // Write body with META_WIP so an interrupted write is detectable on readback
+    blk->commit = META_WIP;
     if (writeFRAM(dst, (uint8_t*)blk, sizeof(*blk)) != HAL_OK) return false;
 
-    /* Write commit byte last — single byte write is as atomic as we get       */
+    // Write commit byte last — this is what makes the block pass valid_blk()
     uint8_t ok = META_OK;
     if (writeFRAM(dst + offsetof(fram_meta_block_t, commit), &ok, 1) != HAL_OK)
         return false;
+
 
     return true;
 }

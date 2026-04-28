@@ -44,8 +44,9 @@ _Min_Stack_Size = 0x400; /* required amount of stack */
 /* Memories definition */
 MEMORY
 {
-  RAM    (xrw)    : ORIGIN = 0x20000000,   LENGTH = 512K
-  FLASH    (rx)    : ORIGIN = 0x8000000,   LENGTH = 2048K
+  DTCMRAM (xrw) : ORIGIN = 0x20000000, LENGTH = 128K
+  RAM     (xrw) : ORIGIN = 0x20020000, LENGTH = 324K
+  FLASH   (rx)  : ORIGIN = 0x08000000, LENGTH = 64K
 }
 
 /* Sections */
