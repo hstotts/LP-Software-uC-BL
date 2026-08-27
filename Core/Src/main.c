@@ -23,6 +23,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "FRAM.h"
+#include "golden_manifest.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -51,7 +52,7 @@ IWDG_HandleTypeDef hiwdg;
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
-static void MPU_Config(void);
+static void MPU_Config(void) __attribute__((unused));
 static void MX_GPIO_Init(void);
 static void MX_IWDG_Init(void);
 static void MX_I2C4_Init(void);
@@ -65,15 +66,15 @@ static void MX_I2C4_Init(void);
 /* ============================================================================
  * BOOTLOADER POLICY CONFIGURATION
  *
- * These are the only values you should need to change to adapt the boot
- * logic to a different slot layout or retry policy.  All switching decisions
- * in JumpToApp reference these constants.
+ * These constants name the two golden slots and set the launch-attempt budget.
+ * The complete executable-slot layout is defined separately in
+ * get_executable_slot_bounds().
  * ============================================================================ */
 
-/* The "golden image" slot is the permanently installed fail-safe firmware.
- * The bootloader falls back to this slot whenever any other image is corrupt
- * or has exhausted its boot attempts.  It should never be the target of an
- * OTA write unless you are intentionally replacing the golden image.
+/* Golden A is the Bank 1 fail-safe image. Golden B is the corresponding
+ * Bank 2 fail-safe. The bootloader prefers the opposite-bank golden after an
+ * OTA failure, then alternates configured goldens after their attempts expire.
+ * Golden sectors are excluded from the OTA erase/program allowlist.
  *
  * Slot 5 = Sector S4 @ 0x08010000 (64 KB, Bank 1).
  * Change this if the golden image lives in a different sector.              */
@@ -84,40 +85,453 @@ static void MX_I2C4_Init(void);
 // Slot 5 = Sector S4 @ 0x08010000.
 #define BOOTLOADER_GOLDEN_FLASH_ADDR  0x08010000u
 
-/* Number of consecutive boot attempts the bootloader will make before
- * declaring an image unhealthy and falling back to the golden image.
- * The application must call its ConfirmBoot() routine within the first
- * successful boot to reset this counter to BOOTLOADER_MAX_BOOT_ATTEMPTS.
- * Change this to allow more or fewer retries.                                */
+#define BOOTLOADER_GOLDEN_B_SLOT_IDX    17u
+#define BOOTLOADER_GOLDEN_B_FLASH_ADDR  0x08110000u
+
+/* Total launches allowed for a newly selected image. Goldens use the complete
+ * budget before alternating. A previously confirmed OTA has the separate
+ * one-retry policy implemented in JumpToApp rule 4b.                         */
 #define BOOTLOADER_MAX_BOOT_ATTEMPTS 3u
 
+#define BOOT_DIAG_MAGIC   0x42444941u /* "BDIA" */
+#define BOOT_DIAG_VERSION 1u
+
+enum {
+    BOOT_STAGE_RESET = 1u,
+    BOOT_STAGE_RECONCILE,
+    BOOT_STAGE_METADATA_LOAD,
+    BOOT_STAGE_STATE_SELECT,
+    BOOT_STAGE_IMAGE_VALIDATE,
+    BOOT_STAGE_METADATA_COMMIT,
+    BOOT_STAGE_HANDOFF,
+    BOOT_STAGE_FAULT = 0x80000000u,
+};
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t boot_count;
+    uint32_t reset_cause;
+    uint32_t previous_stage;
+    uint32_t current_stage;
+    uint32_t fault_kind;
+    uint32_t cfsr;
+    uint32_t hfsr;
+    uint32_t mmfar;
+    uint32_t bfar;
+    uint32_t msp;
+    uint32_t psp;
+} boot_diag_t;
+
+volatile boot_diag_t g_boot_diag
+    __attribute__((section(".noinit.boot_diag"), aligned(8), used));
+
+static void boot_diag_begin(uint32_t reset_cause)
+{
+    uint32_t previous_stage = 0u;
+    uint32_t boot_count = 0u;
+
+    if (g_boot_diag.magic == BOOT_DIAG_MAGIC &&
+        g_boot_diag.version == BOOT_DIAG_VERSION) {
+        previous_stage = g_boot_diag.current_stage;
+        boot_count = g_boot_diag.boot_count;
+    }
+
+    g_boot_diag.magic = BOOT_DIAG_MAGIC;
+    g_boot_diag.version = BOOT_DIAG_VERSION;
+    g_boot_diag.boot_count = boot_count + 1u;
+    g_boot_diag.reset_cause = reset_cause;
+    g_boot_diag.previous_stage = previous_stage;
+    g_boot_diag.current_stage = BOOT_STAGE_RESET;
+    g_boot_diag.fault_kind = 0u;
+    g_boot_diag.cfsr = 0u;
+    g_boot_diag.hfsr = 0u;
+    g_boot_diag.mmfar = 0u;
+    g_boot_diag.bfar = 0u;
+    g_boot_diag.msp = 0u;
+    g_boot_diag.psp = 0u;
+}
+
+static void boot_diag_stage(uint32_t stage)
+{
+    g_boot_diag.current_stage = stage;
+    __DMB();
+}
+
+/* Called by the Cortex fault handlers before they request a system reset. */
+void BootDiag_RecordFault(uint32_t fault_kind)
+{
+    g_boot_diag.current_stage = BOOT_STAGE_FAULT;
+    g_boot_diag.fault_kind = fault_kind;
+    g_boot_diag.cfsr = SCB->CFSR;
+    g_boot_diag.hfsr = SCB->HFSR;
+    g_boot_diag.mmfar = SCB->MMFAR;
+    g_boot_diag.bfar = SCB->BFAR;
+    g_boot_diag.msp = __get_MSP();
+    g_boot_diag.psp = __get_PSP();
+    __DMB();
+}
+
+typedef struct {
+    uint8_t  bank_id;
+    uint32_t base;
+    uint32_t capacity;
+} boot_slot_bounds_t;
+
+/* Return the fixed placement for executable application slots only. */
+static bool get_executable_slot_bounds(uint8_t slot_idx,
+                                       boot_slot_bounds_t* out)
+{
+    if (out == NULL) {
+        return false;
+    }
+
+    if (slot_idx == 5u) {
+        out->bank_id = 0u;
+        out->base = 0x08010000u;
+        out->capacity = 0x00010000u;
+        return true;
+    }
+
+    if (slot_idx >= 6u && slot_idx <= 12u) {
+        out->bank_id = 0u;
+        out->base = 0x08020000u
+                  + ((uint32_t)(slot_idx - 6u) * 0x00020000u);
+        out->capacity = 0x00020000u;
+        return true;
+    }
+
+    if (slot_idx == 17u) {
+        out->bank_id = 1u;
+        out->base = 0x08110000u;
+        out->capacity = 0x00010000u;
+        return true;
+    }
+
+    if (slot_idx >= 18u && slot_idx <= 24u) {
+        out->bank_id = 1u;
+        out->base = 0x08120000u
+                  + ((uint32_t)(slot_idx - 18u) * 0x00020000u);
+        out->capacity = 0x00020000u;
+        return true;
+    }
+
+    /* Slots 1-4 are bootloader; slots 13-16 are reserved. */
+    return false;
+}
+
+/* Validate placement before reading the image, then validate CRC and vectors. */
+static uint8_t validate_boot_image(uint8_t slot_idx,
+                                   const uint8_t* rec,
+                                   uint32_t* flash_addr_out,
+                                   uint32_t* app_sp_out,
+                                   uint32_t* app_start_out)
+{
+    boot_slot_bounds_t slot;
+
+    if (rec == NULL || flash_addr_out == NULL || app_sp_out == NULL ||
+        app_start_out == NULL ||
+        !get_executable_slot_bounds(slot_idx, &slot)) {
+        return WRONG_METADATA_ERROR;
+    }
+
+    uint32_t flash_addr = SLOT_GetFlashAddr(rec);
+    uint32_t image_size = SLOT_GetImageSize(rec);
+    uint32_t stored_crc = SLOT_GetImageCRC32(rec);
+
+    if (rec[SLOT_OFF_IMAGE_INDEX] != slot_idx ||
+        rec[SLOT_OFF_BANK_ID] != slot.bank_id ||
+        flash_addr != slot.base ||
+        image_size < 8u ||
+        image_size > slot.capacity) {
+        return WRONG_METADATA_ERROR;
+    }
+
+    uint32_t image_end = flash_addr + image_size;
+    uint32_t slot_end = slot.base + slot.capacity;
+
+    if (image_end < flash_addr || image_end > slot_end) {
+        return WRONG_METADATA_ERROR;
+    }
+
+    HAL_IWDG_Refresh(&hiwdg);
+    uint32_t computed_crc =
+        Calc_CRC32((const uint8_t*)flash_addr, image_size);
+    HAL_IWDG_Refresh(&hiwdg);
+
+    if (computed_crc != stored_crc) {
+        return IMAGE_CRC32_MISMATCH_ERROR;
+    }
+
+    const uint32_t* vector_table = (const uint32_t*)flash_addr;
+    uint32_t app_sp = vector_table[0];
+    uint32_t app_start = vector_table[1];
+    uint32_t reset_addr = app_start & ~1u;
+
+    if (app_sp <= 0x20000000u || app_sp > 0x20080000u ||
+        (app_sp & 0x7u) != 0u) {
+        return WRONG_METADATA_ERROR;
+    }
+
+    if ((app_start & 1u) == 0u ||
+        reset_addr < flash_addr || reset_addr >= image_end) {
+        return WRONG_METADATA_ERROR;
+    }
+
+    *flash_addr_out = flash_addr;
+    *app_sp_out = app_sp;
+    *app_start_out = app_start;
+    return NO_BOOT_ERROR;
+}
+
+static bool golden_manifest_flash_valid(
+    const fram_golden_manifest_t* image)
+{
+    boot_slot_bounds_t slot;
+
+    if (image == NULL ||
+        (image->slot_id != 5u && image->slot_id != 17u) ||
+        !get_executable_slot_bounds(image->slot_id, &slot) ||
+        image->bank_id != slot.bank_id ||
+        image->flash_addr != slot.base ||
+        image->image_size < 8u ||
+        image->image_size > slot.capacity) {
+        return false;
+    }
+
+    uint32_t image_end = image->flash_addr + image->image_size;
+    if (image_end < image->flash_addr ||
+        image_end > (slot.base + slot.capacity)) {
+        return false;
+    }
+
+    const uint32_t* vectors = (const uint32_t*)image->flash_addr;
+    uint32_t app_sp = vectors[0];
+    uint32_t app_pc = vectors[1];
+    uint32_t reset_addr = app_pc & ~1u;
+
+    if (app_sp <= 0x20000000u || app_sp > 0x20080000u ||
+        (app_sp & 0x7u) != 0u ||
+        (app_pc & 1u) == 0u ||
+        reset_addr < image->flash_addr || reset_addr >= image_end) {
+        return false;
+    }
+
+    HAL_IWDG_Refresh(&hiwdg);
+    uint32_t computed_crc =
+        Calc_CRC32((const uint8_t*)image->flash_addr, image->image_size);
+    HAL_IWDG_Refresh(&hiwdg);
+
+    return computed_crc == image->image_crc;
+}
+
+static bool reconcile_golden_metadata(void)
+{
+    fram_golden_manifest_t images[2];
+    uint8_t image_count = 0u;
+
+#if GOLDEN_A_PRESENT
+    images[image_count++] = (fram_golden_manifest_t) {
+        .slot_id = 5u,
+        .bank_id = 0u,
+        .flash_addr = 0x08010000u,
+        .image_size = GOLDEN_A_IMAGE_SIZE,
+        .image_crc = GOLDEN_A_IMAGE_CRC32,
+    };
+#endif
+
+#if GOLDEN_B_PRESENT
+    images[image_count++] = (fram_golden_manifest_t) {
+        .slot_id = 17u,
+        .bank_id = 1u,
+        .flash_addr = 0x08110000u,
+        .image_size = GOLDEN_B_IMAGE_SIZE,
+        .image_crc = GOLDEN_B_IMAGE_CRC32,
+    };
+#endif
+
+    /* With no configured manifests, retain the existing boot behavior and do
+     * not touch FRAM. This is the safe template state. */
+    if (image_count == 0u)
+        return true;
+
+    for (uint8_t i = 0u; i < image_count; i++) {
+        if (!golden_manifest_flash_valid(&images[i]))
+            return false;
+    }
+
+    return FRAMMETA_BL_ReconcileGoldenManifests(
+        images, image_count, BOOTLOADER_GOLDEN_SLOT_IDX);
+}
+
 /* ============================================================================
- * HELPER: fall_back_to_golden
+ * GOLDEN SELECTION HELPERS
  *
  * Centralises the slot-switch logic so each error path in JumpToApp does
  * not duplicate code.  Updates blk->active_idx and slot_rec_out in-place.
- * Returns false if the requested golden slot index is out of range.
+ * Returns false if its arguments are invalid or no golden is configured.
  * ============================================================================ */
-static bool fall_back_to_golden(fram_meta_block_t* blk,
-                                uint8_t**          slot_rec_out,
-                                uint8_t            error_code)
+static bool golden_present(uint8_t slot_idx)
 {
-    /* Record the error on whichever slot we are abandoning, if it is different */
-    if (blk->active_idx != BOOTLOADER_GOLDEN_SLOT_IDX && *slot_rec_out != NULL) {
-        (*slot_rec_out)[SLOT_OFF_ERROR_CODE] = error_code;
-        SLOT_RecalcCRC(*slot_rec_out);
+    if (slot_idx == BOOTLOADER_GOLDEN_SLOT_IDX) {
+        return GOLDEN_A_PRESENT != 0u;
+    }
+    if (slot_idx == BOOTLOADER_GOLDEN_B_SLOT_IDX) {
+        return GOLDEN_B_PRESENT != 0u;
+    }
+    return false;
+}
+
+static bool is_golden(uint8_t slot_idx)
+{
+    return slot_idx == BOOTLOADER_GOLDEN_SLOT_IDX ||
+           slot_idx == BOOTLOADER_GOLDEN_B_SLOT_IDX;
+}
+
+static uint8_t other_golden(uint8_t slot_idx)
+{
+    if (slot_idx == BOOTLOADER_GOLDEN_SLOT_IDX &&
+        golden_present(BOOTLOADER_GOLDEN_B_SLOT_IDX)) {
+        return BOOTLOADER_GOLDEN_B_SLOT_IDX;
+    }
+    return BOOTLOADER_GOLDEN_SLOT_IDX;
+}
+
+static uint8_t preferred_golden(uint8_t failed_slot)
+{
+    boot_slot_bounds_t bounds;
+
+    if (get_executable_slot_bounds(failed_slot, &bounds) &&
+        bounds.bank_id == 0u &&
+        golden_present(BOOTLOADER_GOLDEN_B_SLOT_IDX)) {
+        return BOOTLOADER_GOLDEN_B_SLOT_IDX;
+    }
+    return BOOTLOADER_GOLDEN_SLOT_IDX;
+}
+
+/* Select a golden for a launch in this boot. The first of its three attempts
+ * is consumed now; images installed by OTA consume their first attempt when
+ * META_PENDING is processed on the following reset. */
+static bool select_golden_for_launch(fram_meta_block_t* blk,
+                                     uint8_t** slot_rec_out,
+                                     uint8_t target_slot,
+                                     uint8_t error_code)
+{
+    if (blk == NULL || slot_rec_out == NULL) {
+        return false;
     }
 
-    blk->active_idx = BOOTLOADER_GOLDEN_SLOT_IDX;
-    *slot_rec_out   = blk->rec[BOOTLOADER_GOLDEN_SLOT_IDX - 1u];
+    if (!golden_present(target_slot)) {
+        target_slot = golden_present(BOOTLOADER_GOLDEN_SLOT_IDX)
+                    ? BOOTLOADER_GOLDEN_SLOT_IDX
+                    : BOOTLOADER_GOLDEN_B_SLOT_IDX;
+    }
+    if (!golden_present(target_slot)) {
+        return false;
+    }
 
-    /* Reset the golden slot to a clean first-boot state */
-    (*slot_rec_out)[SLOT_OFF_NEW_META]     = META_PENDING;
-    (*slot_rec_out)[SLOT_OFF_BOOT_FB]      = BOOT_NEW_IMAGE;
-    (*slot_rec_out)[SLOT_OFF_BOOT_COUNTER] = BOOTLOADER_MAX_BOOT_ATTEMPTS;
-    (*slot_rec_out)[SLOT_OFF_ERROR_CODE]   = error_code;
+    if (*slot_rec_out != NULL) {
+        SLOT_SetError(*slot_rec_out, error_code);
+    }
+
+    blk->active_idx = target_slot;
+    *slot_rec_out = blk->rec[target_slot - 1u];
+    (*slot_rec_out)[SLOT_OFF_NEW_META] = META_CONFIRMED;
+    (*slot_rec_out)[SLOT_OFF_BOOT_FB] = BOOT_NEW_IMAGE;
+    (*slot_rec_out)[SLOT_OFF_BOOT_COUNTER] =
+        BOOTLOADER_MAX_BOOT_ATTEMPTS - 1u;
+    (*slot_rec_out)[SLOT_OFF_ERROR_CODE] = error_code;
     SLOT_RecalcCRC(*slot_rec_out);
     return true;
+}
+
+/* Arm a golden as the starting candidate on the next reset without consuming
+ * an attempt. Used when every configured golden was invalid in this boot. */
+static void select_golden_for_next_reset(fram_meta_block_t* blk,
+                                         uint8_t target_slot,
+                                         uint8_t error_code)
+{
+    if (!golden_present(target_slot)) {
+        target_slot = golden_present(BOOTLOADER_GOLDEN_SLOT_IDX)
+                    ? BOOTLOADER_GOLDEN_SLOT_IDX
+                    : BOOTLOADER_GOLDEN_B_SLOT_IDX;
+    }
+    if (!golden_present(target_slot)) {
+        return;
+    }
+
+    uint8_t* rec = blk->rec[target_slot - 1u];
+    blk->active_idx = target_slot;
+    rec[SLOT_OFF_NEW_META] = META_PENDING;
+    rec[SLOT_OFF_BOOT_FB] = BOOT_NEW_IMAGE;
+    rec[SLOT_OFF_BOOT_COUNTER] = BOOTLOADER_MAX_BOOT_ATTEMPTS;
+    rec[SLOT_OFF_ERROR_CODE] = error_code;
+    SLOT_RecalcCRC(rec);
+}
+
+static void jump_to_image(uint32_t flash_addr,
+                          uint32_t app_sp,
+                          uint32_t app_start)
+    __attribute__((noreturn));
+
+static void jump_to_image(uint32_t flash_addr,
+                          uint32_t app_sp,
+                          uint32_t app_start)
+{
+    boot_diag_stage(BOOT_STAGE_HANDOFF);
+
+    HAL_I2C_DeInit(&hi2c4);
+    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_8 | GPIO_PIN_9);
+    __HAL_RCC_I2C4_FORCE_RESET();
+    HAL_Delay(10);
+    __HAL_RCC_I2C4_RELEASE_RESET();
+
+    __disable_irq();
+    SysTick->CTRL = 0u;
+    SysTick->LOAD = 0u;
+    SysTick->VAL = 0u;
+
+    uint32_t irq_banks = (SCnSCB->ICTR & 0x0Fu) + 1u;
+    for (uint32_t i = 0u; i < irq_banks; i++) {
+        NVIC->ICER[i] = 0xFFFFFFFFu;
+        NVIC->ICPR[i] = 0xFFFFFFFFu;
+    }
+    SCB->ICSR = SCB_ICSR_PENDSTCLR_Msk | SCB_ICSR_PENDSVCLR_Msk;
+
+    SCB->VTOR = flash_addr;
+    __DSB();
+    __ISB();
+    __set_MSP(app_sp);
+
+    ((void (*)(void))app_start)();
+    while (1) { }
+}
+
+/* FRAM is not a prerequisite for the compiled-in Golden A recovery path. */
+static void boot_golden_a_without_metadata(void)
+    __attribute__((noreturn));
+
+static void boot_golden_a_without_metadata(void)
+{
+#if GOLDEN_A_PRESENT
+    const fram_golden_manifest_t golden_a = {
+        .slot_id = BOOTLOADER_GOLDEN_SLOT_IDX,
+        .bank_id = 0u,
+        .flash_addr = BOOTLOADER_GOLDEN_FLASH_ADDR,
+        .image_size = GOLDEN_A_IMAGE_SIZE,
+        .image_crc = GOLDEN_A_IMAGE_CRC32,
+    };
+
+    if (golden_manifest_flash_valid(&golden_a)) {
+        const uint32_t* vectors =
+            (const uint32_t*)BOOTLOADER_GOLDEN_FLASH_ADDR;
+        jump_to_image(BOOTLOADER_GOLDEN_FLASH_ADDR,
+                      vectors[0], vectors[1]);
+    }
+#endif
+
+    Error_Handler();
+    while (1) { }
 }
 
 /* ============================================================================
@@ -126,14 +540,15 @@ static bool fall_back_to_golden(fram_meta_block_t* blk,
  * Boot-decision sequence:
  *
  *  1. Load A/B FRAM metadata; pick the valid, newer block.
- *     → If neither block is valid, call InitDefaults and retry once.
- *     → If FRAM is unresponsive, spin in Error_Handler.
+ *     → If FRAM remains unavailable after bounded recovery, boot Golden A
+ *       directly from its compiled manifest without requiring a FRAM write.
  *
  *  2. Read active_idx to find which slot to boot.
- *     → If out of range [1..NUM_SLOTS], fall back to golden.
+ *     → If out of range [1..NUM_SLOTS], select the first configured golden
+ *       (Golden A when present, otherwise Golden B).
  *
  *  3. Check the slot record's CRC16.
- *     → If invalid, fall back to golden.
+ *     → If invalid, fall back to the first configured golden.
  *
  *  4. Evaluate the boot-counter / confirmation state:
  *
@@ -142,50 +557,50 @@ static bool fall_back_to_golden(fram_meta_block_t* blk,
  *        The application must call ConfirmBoot() before next reset.
  *
  *     b) META_CONFIRMED + BOOTED_OK (application confirmed itself):
- *        Check for a watchdog reset — if one occurred, fall back to golden.
- *        Otherwise boot normally.
+ *        A confirmed OTA gets one retry after an IWDG reset. Goldens restart
+ *        their three-attempt budget. Otherwise boot normally.
  *
  *     c) META_CONFIRMED + BOOT_NEW_IMAGE (previous boot did not confirm):
  *        Decrement boot_counter.  If counter > 0, retry the same image.
- *        If counter == 0, fall back to golden.
+ *        If counter == 0, enter or advance the Golden A/B cycle.
  *
  *     d) Unknown new_metadata value: fall back to golden.
  *
  *  5. Verify the flash image CRC-32 against the value stored in the slot.
- *     → Mismatch: fall back to golden (or Error_Handler if golden also fails).
+ *     → Invalid images are skipped immediately; each configured golden is
+ *       checked at most once per boot, then the device resets.
  *     → flash_addr == 0 or out of range: fall back without CRC check.
  *
  *  6. Commit the updated metadata block to FRAM (A/B flip, seq++).
  *
- *  7. Disable interrupts, set VTOR, set MSP, jump to reset handler.
+ *  7. Clear inherited NVIC state, set VTOR/MSP, and jump with PRIMASK set.
+ *     The application re-enables IRQs before HAL_Init().
  *
- * To change the fallback target or retry count, edit the #defines above.
- * To add a new error path, call fall_back_to_golden() and set the appropriate
- * SLOT_OFF_* fields before the commit in step 6.
+ * To change the retry count, edit BOOTLOADER_MAX_BOOT_ATTEMPTS above.
  * ============================================================================ */
 void JumpToApp(void)
 {
-    // TEMPORARY: force re-init of FRAM metadata. Remove after one boot.
-    //FRAMMETA_BL_InitDefaults(BOOTLOADER_GOLDEN_SLOT_IDX);
     fram_meta_block_t blk;
     uint16_t cur_addr = 0;
+
+    bool was_iwdg_reset =
+        (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST) != RESET);
+    bool was_software_reset =
+        (__HAL_RCC_GET_FLAG(RCC_FLAG_SFTRST) != RESET);
+    bool was_commanded_software_reset =
+        was_software_reset &&
+        g_boot_diag.previous_stage == BOOT_STAGE_HANDOFF;
+
+    /* Reset flags are sticky, so consume them exactly once per boot. */
+    __HAL_RCC_CLEAR_RESET_FLAGS();
 
     /* ---------------------------------------------------------------------- */
     /* Step 1 — Load FRAM metadata                                             */
     /* ---------------------------------------------------------------------- */
+    boot_diag_stage(BOOT_STAGE_METADATA_LOAD);
     if (!FRAMMETA_BL_Load(&blk, &cur_addr))
     {
-        /* Neither A nor B block is valid.
-         * This is either first power-on or full FRAM corruption.
-         * Write factory defaults pointing to the golden image and retry.     */
-        FRAMMETA_BL_InitDefaults(BOOTLOADER_GOLDEN_SLOT_IDX);
-
-        if (!FRAMMETA_BL_Load(&blk, &cur_addr))
-        {
-            /* InitDefaults succeeded but we still cannot read back a valid
-             * block — FRAM is unresponsive or severely faulty.               */
-            Error_Handler();
-        }
+        boot_golden_a_without_metadata();
     }
 
     /* ---------------------------------------------------------------------- */
@@ -193,12 +608,16 @@ void JumpToApp(void)
     /* ---------------------------------------------------------------------- */
     uint8_t  slot_idx = blk.active_idx;
     uint8_t* slot_rec = NULL;
+    bool launch_already_prepared = false;
 
     if (slot_idx < 1u || slot_idx > NUM_SLOTS)
     {
-        /* active_idx is out of range — clamp to golden.
-         * Modify this condition if you want a different out-of-range policy. */
-        fall_back_to_golden(&blk, &slot_rec, WRONG_METADATA_ERROR);
+        if (!select_golden_for_launch(&blk, &slot_rec,
+                                      BOOTLOADER_GOLDEN_SLOT_IDX,
+                                      WRONG_METADATA_ERROR)) {
+            Error_Handler();
+        }
+        launch_already_prepared = true;
         slot_idx = blk.active_idx;
     }
     else
@@ -209,42 +628,53 @@ void JumpToApp(void)
     /* ---------------------------------------------------------------------- */
     /* Step 3 — Validate the slot record's CRC16                               */
     /* ---------------------------------------------------------------------- */
-    if (!SLOT_CRCValid(slot_rec))
+    if (slot_rec == NULL || !SLOT_CRCValid(slot_rec))
     {
-        /* The slot's 20-byte record is corrupted.
-         * If we are already on the golden slot and that is also corrupt,
-         * we fall back with an Error_Handler below at the flash check.       */
-        fall_back_to_golden(&blk, &slot_rec, CORRUPTED_METADATA_ERROR);
+        if (!select_golden_for_launch(&blk, &slot_rec,
+                                      BOOTLOADER_GOLDEN_SLOT_IDX,
+                                      CORRUPTED_METADATA_ERROR)) {
+            Error_Handler();
+        }
+        launch_already_prepared = true;
         slot_idx = blk.active_idx;
     }
+
+    boot_diag_stage(BOOT_STAGE_STATE_SELECT);
 
     /* ---------------------------------------------------------------------- */
     /* Step 4 — Boot counter / confirmation logic                              */
     /*                                                                         */
-    /* Read the relevant state fields once up front.  Each branch updates     */
-    /* slot_rec directly, and SLOT_RecalcCRC() is called at the end of each   */
-    /* branch to keep the record CRC consistent.                               */
+    /* Read the relevant state fields once up front. State-transition branches */
+    /* update slot_rec directly and recalculate its CRC before continuing.     */
     /* ---------------------------------------------------------------------- */
     uint8_t new_meta     = slot_rec[SLOT_OFF_NEW_META];
     uint8_t boot_fb      = slot_rec[SLOT_OFF_BOOT_FB];
     uint8_t boot_counter = slot_rec[SLOT_OFF_BOOT_COUNTER];
 
-    if (new_meta == META_PENDING)
+    if (launch_already_prepared)
+    {
+        /* The selection helper already consumed this launch's first golden
+         * attempt. Do not run the selected record through rule 4c again. */
+    }
+    else if (new_meta == META_PENDING)
     {
         /* ------------------------------------------------------------------ */
         /* 4a — Newly written OTA image, first boot attempt.                  */
         /*                                                                     */
         /* Clear the pending flag so the application knows it is on a fresh   */
         /* boot.  boot_counter was set to BOOTLOADER_MAX_BOOT_ATTEMPTS when   */
-        /* FWUP_FLASH committed the metadata; do not decrement it yet — the   */
-        /* application gets its first full attempt before the counter drops.  */
+        /* FWUP_FLASH committed the metadata.  Consume one attempt before     */
+        /* every launch, including this first launch, so the configured       */
+        /* maximum is the total number of launches rather than retry count.   */
         /*                                                                     */
         /* The application is responsible for calling ConfirmBoot() which     */
         /* sets BOOTED_OK and commits the metadata before the next reset.     */
         /* ------------------------------------------------------------------ */
-        slot_rec[SLOT_OFF_NEW_META]   = META_CONFIRMED;
-        slot_rec[SLOT_OFF_BOOT_FB]    = BOOT_NEW_IMAGE;
-        slot_rec[SLOT_OFF_ERROR_CODE] = NO_BOOT_ERROR;
+        slot_rec[SLOT_OFF_NEW_META]     = META_CONFIRMED;
+        slot_rec[SLOT_OFF_BOOT_FB]      = BOOT_NEW_IMAGE;
+        slot_rec[SLOT_OFF_BOOT_COUNTER] =
+            (boot_counter > 0u) ? (boot_counter - 1u) : 0u;
+        slot_rec[SLOT_OFF_ERROR_CODE]   = NO_BOOT_ERROR;
         SLOT_RecalcCRC(slot_rec);
     }
     else if (new_meta == META_CONFIRMED && boot_fb == BOOTED_OK)
@@ -252,22 +682,28 @@ void JumpToApp(void)
         /* ------------------------------------------------------------------ */
         /* 4b — Image confirmed healthy on a previous boot.                   */
         /*                                                                     */
-        /* Check for a watchdog reset.  A watchdog firing after BOOTED_OK     */
-        /* indicates the application confirmed itself but later hung or        */
-        /* crashed.  Policy: fall back to golden image.                        */
-        /*                                                                     */
-        /* Change this block if you want to retry the current image instead   */
-        /* of switching to the golden image after a watchdog reset.           */
+        /* A confirmed OTA gets one retry after an IWDG reset. Confirmed       */
+        /* goldens restart their own three-attempt budget.                     */
         /* ------------------------------------------------------------------ */
-        if (__HAL_RCC_GET_FLAG(RCC_FLAG_IWDGRST))
+        if (was_iwdg_reset)
         {
-            __HAL_RCC_CLEAR_RESET_FLAGS();
-            fall_back_to_golden(&blk, &slot_rec, HARDWARE_RESET_ERROR);
+            if (is_golden(slot_idx)) {
+                if (!select_golden_for_launch(&blk, &slot_rec, slot_idx,
+                                              HARDWARE_RESET_ERROR)) {
+                    Error_Handler();
+                }
+            } else {
+                slot_rec[SLOT_OFF_NEW_META] = META_CONFIRMED;
+                slot_rec[SLOT_OFF_BOOT_FB] = BOOT_NEW_IMAGE;
+                slot_rec[SLOT_OFF_BOOT_COUNTER] = 0u;
+                slot_rec[SLOT_OFF_ERROR_CODE] = HARDWARE_RESET_ERROR;
+                SLOT_RecalcCRC(slot_rec);
+            }
             slot_idx = blk.active_idx;
         }
         else
         {
-            /* Normal healthy boot — no action required. */
+            /* Normal healthy boot — clear any prior boot error. */
             slot_rec[SLOT_OFF_ERROR_CODE] = NO_BOOT_ERROR;
             SLOT_RecalcCRC(slot_rec);
         }
@@ -282,7 +718,12 @@ void JumpToApp(void)
         /*                                                                     */
         /* Change the threshold or fallback target here if needed.            */
         /* ------------------------------------------------------------------ */
-        if (boot_counter > 0u)
+        if (was_commanded_software_reset)
+        {
+            /* A commanded reboot is not evidence that the image failed. */
+            SLOT_RecalcCRC(slot_rec);
+        }
+        else if (boot_counter > 0u)
         {
             /* Still have attempts remaining.  Retry the same image.         */
             slot_rec[SLOT_OFF_BOOT_COUNTER] = boot_counter - 1u;
@@ -291,8 +732,17 @@ void JumpToApp(void)
         }
         else
         {
-            /* All attempts exhausted.  Give up on this image and fall back. */
-            fall_back_to_golden(&blk, &slot_rec, BOOT_FAILURE_PREVIOUS_IMAGE_ERROR);
+            uint8_t target = is_golden(slot_idx)
+                           ? other_golden(slot_idx)
+                           : preferred_golden(slot_idx);
+            uint8_t fallback_error =
+                slot_rec[SLOT_OFF_ERROR_CODE] == HARDWARE_RESET_ERROR
+                ? HARDWARE_RESET_ERROR
+                : BOOT_FAILURE_PREVIOUS_IMAGE_ERROR;
+            if (!select_golden_for_launch(
+                    &blk, &slot_rec, target, fallback_error)) {
+                Error_Handler();
+            }
             slot_idx = blk.active_idx;
         }
     }
@@ -301,81 +751,72 @@ void JumpToApp(void)
         /* ------------------------------------------------------------------ */
         /* 4d — Unknown / invalid new_metadata value.  Treat as corrupted.   */
         /* ------------------------------------------------------------------ */
-        fall_back_to_golden(&blk, &slot_rec, WRONG_METADATA_ERROR);
+        if (!select_golden_for_launch(&blk, &slot_rec,
+                                      BOOTLOADER_GOLDEN_SLOT_IDX,
+                                      WRONG_METADATA_ERROR)) {
+            Error_Handler();
+        }
         slot_idx = blk.active_idx;
     }
 
     /* ---------------------------------------------------------------------- */
     /* Step 5 — Read flash address and verify CRC-32                           */
     /* ---------------------------------------------------------------------- */
-    uint32_t flash_addr  = SLOT_GetFlashAddr(slot_rec);
-    uint32_t image_size  = SLOT_GetImageSize(slot_rec);
-    uint32_t stored_crc  = SLOT_GetImageCRC32(slot_rec);
+    uint32_t flash_addr = 0;
+    uint32_t app_sp = 0;
+    uint32_t app_start = 0;
 
-    /* Basic sanity check: address must be within STM32F767 flash range and   */
-    /* image_size must be non-zero.  Adjust the bounds for other devices.     */
-    bool addr_valid = (flash_addr >= 0x08000000u)
-                   && (flash_addr <  0x08200000u)
-                   && (image_size > 0u);
+    bool golden_a_checked = false;
+    bool golden_b_checked = false;
+    uint8_t validation_error;
 
-    if (addr_valid)
+    boot_diag_stage(BOOT_STAGE_IMAGE_VALIDATE);
+    for (;;)
     {
-        /* Compute CRC-32 over the flash image.  Refresh the IWDG on each    */
-        /* side of the call — CRC-32 over a large image can take many ms.    */
-        HAL_IWDG_Refresh(&hiwdg);
-        uint32_t computed_crc = Calc_CRC32((const uint8_t*)flash_addr, image_size);
-        HAL_IWDG_Refresh(&hiwdg);
-
-        if (computed_crc != stored_crc)
-        {
-            /* Flash image is corrupt.  Record the error on the current slot. */
-            SLOT_SetError(slot_rec, IMAGE_CRC32_MISMATCH_ERROR);
-
-            if (slot_idx != BOOTLOADER_GOLDEN_SLOT_IDX)
-            {
-                /* Try the golden image instead. */
-                fall_back_to_golden(&blk, &slot_rec, IMAGE_CRC32_MISMATCH_ERROR);
-                slot_idx  = blk.active_idx;
-                flash_addr = SLOT_GetFlashAddr(slot_rec);
-                image_size = SLOT_GetImageSize(slot_rec);
-                stored_crc = SLOT_GetImageCRC32(slot_rec);
-
-                /* CRC-32 check the golden image as well.                     */
-                HAL_IWDG_Refresh(&hiwdg);
-                computed_crc = Calc_CRC32((const uint8_t*)flash_addr, image_size);
-                HAL_IWDG_Refresh(&hiwdg);
-
-                if (computed_crc != stored_crc)
-                {
-                    /* Golden image is also corrupt — nothing safe to boot.   */
-                    Error_Handler();
-                }
-            }
-            else
-            {
-                /* We are already on the golden image and it is corrupt too.  */
-                Error_Handler();
-            }
-        }
-    }
-    else
-    {
-        /* flash_addr is zero or out of range — the slot was never written.   */
-        /* Fall back to golden without a CRC check; the golden image should   */
-        /* always be pre-flashed at the factory.                              */
-        if (slot_idx != BOOTLOADER_GOLDEN_SLOT_IDX)
-        {
-            fall_back_to_golden(&blk, &slot_rec, WRONG_METADATA_ERROR);
-            slot_idx   = blk.active_idx;
-            flash_addr = SLOT_GetFlashAddr(slot_rec);
+        validation_error =
+            (is_golden(slot_idx) && !golden_present(slot_idx))
+            ? WRONG_METADATA_ERROR
+            : validate_boot_image(
+                  slot_idx, slot_rec, &flash_addr, &app_sp, &app_start);
+        if (validation_error == NO_BOOT_ERROR) {
+            break;
         }
 
-        /* If the golden image's address is also unset, there is nothing      */
-        /* to boot — this indicates the device was never properly programmed. */
-        if (flash_addr == 0u || flash_addr < 0x08000000u)
-        {
+        if (slot_rec != NULL) {
+            SLOT_SetError(slot_rec, validation_error);
+        }
+        if (slot_idx == BOOTLOADER_GOLDEN_SLOT_IDX) {
+            golden_a_checked = true;
+        } else if (slot_idx == BOOTLOADER_GOLDEN_B_SLOT_IDX) {
+            golden_b_checked = true;
+        }
+
+        uint8_t target = is_golden(slot_idx)
+                       ? other_golden(slot_idx)
+                       : preferred_golden(slot_idx);
+        bool already_checked =
+            (target == BOOTLOADER_GOLDEN_SLOT_IDX && golden_a_checked) ||
+            (target == BOOTLOADER_GOLDEN_B_SLOT_IDX && golden_b_checked);
+
+        if (already_checked || !golden_present(target)) {
+            /* Every configured golden was placement/vector/CRC invalid. Arm
+             * the next cycle's starting candidate, persist if possible, and
+             * reset instead of spinning in the bootloader. */
+            select_golden_for_next_reset(
+                &blk, other_golden(slot_idx), validation_error);
+            bool saved = FRAMMETA_BL_CommitNext(&blk, cur_addr);
+            if (!saved) {
+                saved = FRAMMETA_BL_CommitNext(&blk, cur_addr);
+            }
+            (void)saved;
             Error_Handler();
         }
+
+        if (!select_golden_for_launch(&blk, &slot_rec, target,
+                                      validation_error)) {
+            Error_Handler();
+        }
+        slot_idx = blk.active_idx;
     }
 
     /* ---------------------------------------------------------------------- */
@@ -385,44 +826,32 @@ void JumpToApp(void)
     /* commit byte last.  The previous valid copy is preserved until the new   */
     /* one is fully committed, ensuring power-loss safety.                     */
     /* ---------------------------------------------------------------------- */
-    FRAMMETA_BL_CommitNext(&blk, cur_addr);
+    boot_diag_stage(BOOT_STAGE_METADATA_COMMIT);
+    bool metadata_committed = FRAMMETA_BL_CommitNext(&blk, cur_addr);
 
-    /* ---------------------------------------------------------------------- */
-    /* Step 7 — Jump to application                                            */
-    /* ---------------------------------------------------------------------- */
-    uint32_t* vector_table = (uint32_t*)flash_addr;
-    uint32_t  app_sp       = vector_table[0];   /* Initial Stack Pointer      */
-    uint32_t  app_start    = vector_table[1];   /* Reset Handler address      */
+    if (!metadata_committed)
+    {
+        metadata_committed = FRAMMETA_BL_CommitNext(&blk, cur_addr);
+    }
 
-    // De-initialise all bootloader peripherals before jumping so the
-    // application starts with a clean peripheral state.
-    HAL_I2C_DeInit(&hi2c4);
-    HAL_GPIO_DeInit(GPIOB, GPIO_PIN_8 | GPIO_PIN_9);  // I2C4 pins
-    __HAL_RCC_I2C4_FORCE_RESET();
-    HAL_Delay(10);
-    __HAL_RCC_I2C4_RELEASE_RESET();
-    /* Disable all interrupts and stop the SysTick before transferring control */
-    __disable_irq();
-    SysTick->CTRL = 0;
+    if (!metadata_committed)
+    {
+        /*
+         * Do not boot using a state transition that was not persisted.
+         * The previous A/B copy remains available for a later reset.
+         */
+        Error_Handler();
+    }
 
-    /* Relocate the interrupt vector table to the application's flash address. */
-    SCB->VTOR = flash_addr;
-
-    /* Load the application's initial stack pointer into MSP.                 */
-    __set_MSP(app_sp);
-
-    /* Jump to the application's reset handler.  Should never return.         */
-    typedef void (*pFunction)(void);
-    pFunction app_entry = (pFunction)app_start;
-    app_entry();
-
-    while (1);  /* unreachable */
+    /* Step 7 — the handoff helper clears inherited interrupt state, then the
+     * application explicitly re-enables IRQs before HAL_Init(). */
+    jump_to_image(flash_addr, app_sp, app_start);
 }
 
 /* USER CODE END 0 */
 
 /**
-  * @brief  The application entry point.
+  * @brief  The bootloader entry point.
   * @retval int
   */
 int main(void)
@@ -434,13 +863,18 @@ int main(void)
    * If you regenerate this file with STM32CubeIDE it will be uncommented
    * automatically — comment it out again before building the bootloader.    */
 
+  boot_diag_begin(RCC->CSR);
+
   /* USER CODE END 1 */
 
   /* MPU Configuration--------------------------------------------------------*/
 	//  MPU_Config();
 
   /* MCU Configuration--------------------------------------------------------*/
-  HAL_Init();
+  if (HAL_Init() != HAL_OK)
+  {
+    Error_Handler();
+  }
 
   /* USER CODE BEGIN Init */
 
@@ -465,7 +899,13 @@ int main(void)
   __HAL_DBGMCU_FREEZE_IWDG();
 
   /* Small delay to allow I2C and FRAM to settle after power-on.             */
-  HAL_Delay(2000);
+  HAL_Delay(50);
+
+  /* Manifest entries are normally already reflected in FRAM. After a golden
+   * image rebuild, or on blank metadata, validate the exact flash bytes and
+   * reconcile only the golden records before normal boot selection. */
+  boot_diag_stage(BOOT_STAGE_RECONCILE);
+  (void)reconcile_golden_metadata();
 
   JumpToApp();
 
@@ -568,7 +1008,7 @@ static void MX_IWDG_Init(void)
 
   /* USER CODE END IWDG_Init 1 */
   hiwdg.Instance = IWDG;
-  hiwdg.Init.Prescaler = IWDG_PRESCALER_64;
+  hiwdg.Init.Prescaler = IWDG_PRESCALER_128;
   hiwdg.Init.Window = 4095;
   hiwdg.Init.Reload = 4095;
   if (HAL_IWDG_Init(&hiwdg) != HAL_OK)
@@ -616,17 +1056,17 @@ void MPU_Config(void)
 }
 
 /**
-  * @brief  Error handler — disables interrupts and spins.
+  * @brief  Record a bootloader failure, disable interrupts, and reset.
   */
 void Error_Handler(void)
 {
   /* USER CODE BEGIN Error_Handler_Debug */
-  //__disable_irq();
-  while (1) {
-      // Refresh IWDG to prevent unintended reset during debug.
-      // In production this loop should never be reached.
-      HAL_IWDG_Refresh(&hiwdg);
-  }
+  g_boot_diag.current_stage = BOOT_STAGE_FAULT;
+  g_boot_diag.fault_kind = 0xEEEE0001u;
+  __DMB();
+  __disable_irq();
+  NVIC_SystemReset();
+  while (1) { }
   /* USER CODE END Error_Handler_Debug */
 }
 
