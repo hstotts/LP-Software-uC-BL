@@ -1,9 +1,0 @@
-../Core/Src/main.c:101:13:fall_back_to_golden	3
-../Core/Src/main.c:166:6:JumpToApp	23
-../Core/Src/main.c:428:5:main	1
-../Core/Src/main.c:489:6:SystemClock_Config	3
-../Core/Src/main.c:523:13:MX_I2C4_Init	4
-../Core/Src/main.c:561:13:MX_IWDG_Init	2
-../Core/Src/main.c:586:13:MX_GPIO_Init	1
-../Core/Src/main.c:599:6:MPU_Config	1
-../Core/Src/main.c:621:6:Error_Handler	1
